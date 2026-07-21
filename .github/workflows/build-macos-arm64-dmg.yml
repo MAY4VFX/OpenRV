@@ -1,0 +1,94 @@
+name: Build macOS ARM64 DMG
+
+on:
+  workflow_dispatch:
+    inputs:
+      clean_dependencies:
+        description: Ignore the dependency cache and rebuild everything
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openrv-macos-arm64-dmg
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: OpenRV CY2025 Release (Apple Silicon)
+    runs-on: macos-14
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out OpenRV
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      # Reuse the build procedure maintained and exercised by upstream OpenRV.
+      - name: Build and install OpenRV
+        uses: ./.github/actions/build-macos
+        with:
+          arch-type: arm64
+          build-type: Release
+          qt-version: 6.5.3
+          qt-version-short: "6.5"
+          python-version: "3.11"
+          cmake-version: 3.31.6
+          vfx-platform: CY2025
+          skip_deps_cache: ${{ inputs.clean_dependencies && 'true' || 'false' }}
+
+      - name: Verify Apple Silicon application
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d _install/RV.app
+          test -x _install/RV.app/Contents/MacOS/RV
+
+          rv_arch=$(file _install/RV.app/Contents/MacOS/RV)
+          echo "$rv_arch"
+          grep -q "arm64" <<<"$rv_arch"
+
+          version=$(git describe --tags --always | sed 's/^v//')
+          echo "RV_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Ad-hoc sign application
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign --force --deep --sign - _install/RV.app
+          codesign --verify --deep --strict --verbose=2 _install/RV.app
+
+      - name: Create DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg_name="OpenRV-${RV_VERSION}-macOS-arm64.dmg"
+
+          mkdir -p dmg-root dist
+          ditto _install/RV.app dmg-root/RV.app
+          ln -s /Applications dmg-root/Applications
+
+          hdiutil create \
+            -volname "OpenRV ${RV_VERSION} ARM64" \
+            -srcfolder dmg-root \
+            -format UDZO \
+            -ov \
+            "dist/$dmg_name"
+
+          hdiutil verify "dist/$dmg_name"
+          shasum -a 256 "dist/$dmg_name" > "dist/$dmg_name.sha256"
+          ls -lh dist
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: OpenRV-${{ env.RV_VERSION }}-macOS-arm64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
