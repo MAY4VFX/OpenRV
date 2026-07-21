@@ -10,7 +10,8 @@ on:
         default: false
 
 permissions:
-  contents: read
+  actions: write
+  contents: write
 
 concurrency:
   group: openrv-macos-arm64-dmg
@@ -53,8 +54,12 @@ jobs:
           echo "$rv_arch"
           grep -q "arm64" <<<"$rv_arch"
 
-          version=$(git describe --tags --always | sed 's/^v//')
+          version=$(git describe \
+            --tags \
+            --always \
+            --exclude '*-macos-*' | sed 's/^v//')
           echo "RV_VERSION=$version" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=v${version}-macos-arm64" >> "$GITHUB_ENV"
 
       - name: Ad-hoc sign application
         shell: bash
@@ -81,14 +86,63 @@ jobs:
             "dist/$dmg_name"
 
           hdiutil verify "dist/$dmg_name"
-          shasum -a 256 "dist/$dmg_name" > "dist/$dmg_name.sha256"
+          (
+            cd dist
+            shasum -a 256 "$dmg_name" > "$dmg_name.sha256"
+          )
           ls -lh dist
 
-      - name: Upload DMG
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: OpenRV-${{ env.RV_VERSION }}-macOS-arm64
-          path: dist/*
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          title="OpenRV ${RV_VERSION} for macOS Apple Silicon (arm64)"
+          notes=$(cat <<EOF
+          Community build of ASWF OpenRV for Apple Silicon Macs.
+
+          - Native arm64 build for M1, M2, M3, M4, and M5 Macs
+          - Ad-hoc code signed; not notarized by Apple
+          - Built automatically from commit ${GITHUB_SHA}
+          - DMG and SHA-256 checksum are attached below
+
+          Installation: open the DMG and copy RV.app to /Applications. On the first launch, macOS verification may take several minutes.
+          EOF
+          )
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* \
+              --clobber \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$title" \
+              --notes "$notes"
+          fi
+
+          asset_count=$(gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json assets \
+            --jq '.assets | length')
+          test "$asset_count" -eq 2
+
+      - name: Clean workflow artifacts
+        if: ${{ success() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+            --jq '.artifacts[].id' |
+          while read -r artifact_id; do
+            test -n "$artifact_id" || continue
+            gh api --method DELETE \
+              "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}"
+          done
