@@ -1,0 +1,105 @@
+name: Watch upstream releases
+
+# This fork exists to publish Apple Silicon DMGs of upstream OpenRV, which
+# Autodesk does not ship. Nothing in the source is ours, so there is no reason
+# to rebuild on a schedule: a build is only worth an hour of runner time when
+# upstream cuts a new release. This job is the cheap daily check that decides
+# whether that happened; the expensive build below only runs when it did.
+
+on:
+  schedule:
+    # 06:00 UTC — after upstream's own nightly matrix has settled.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: openrv-upstream-release-watch
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: AcademySoftwareFoundation/OpenRV
+
+jobs:
+  check:
+    name: Check upstream for an unbuilt release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    outputs:
+      build: ${{ steps.compare.outputs.build }}
+      ref: ${{ steps.compare.outputs.ref }}
+      version: ${{ steps.compare.outputs.version }}
+
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Compare latest upstream release against published DMGs
+        id: compare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          upstream_tag=$(gh release view \
+            --repo "$UPSTREAM_REPO" \
+            --json tagName \
+            --jq .tagName)
+
+          # The tag reaches git refs and a checkout ref, so accept only the
+          # exact vX.Y.Z shape upstream uses and refuse anything else.
+          if [[ ! "$upstream_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream tag format: ${upstream_tag}"
+            exit 1
+          fi
+
+          version="${upstream_tag#v}"
+          release_tag="v${version}-macos-arm64"
+
+          echo "latest upstream release : ${upstream_tag}"
+          echo "our release tag would be: ${release_tag}"
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Already published — nothing to do."
+            {
+              echo "### No build needed"
+              echo "Upstream is at \`${upstream_tag}\`, which is already published as \`${release_tag}\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # The build checks out the tag itself so that `git describe` yields a
+          # clean version, which means the tag has to exist in this fork.
+          git fetch --no-tags \
+            "https://github.com/${UPSTREAM_REPO}.git" \
+            "refs/tags/${upstream_tag}:refs/tags/${upstream_tag}"
+          git push origin "refs/tags/${upstream_tag}"
+
+          {
+            echo "build=true"
+            echo "ref=${upstream_tag}"
+            echo "version=${version}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Building ${upstream_tag}"
+            echo "Upstream published \`${upstream_tag}\` and no \`${release_tag}\` release exists here yet."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build DMG for ${{ needs.check.outputs.version }}
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    uses: ./.github/workflows/build-macos-arm64-dmg.yml
+    permissions:
+      contents: write
+      actions: write
+    with:
+      ref: ${{ needs.check.outputs.ref }}
