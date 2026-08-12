@@ -65,12 +65,20 @@ jobs:
           echo "latest upstream release : ${upstream_tag}"
           echo "our release tag would be: ${release_tag}"
 
-          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # A manual build off upstream's main lands as v4.0.1-5-g94a0cd90-macos-arm64:
+          # the same release plus commits on top. That is newer than the release,
+          # so it counts as covered and must not trigger a rebuild of the tag
+          # itself. Anchoring the digits keeps 4.0.1 from matching 4.0.10.
+          version_re="${version//./\\.}"
+          covered="^v${version_re}(-[0-9]+-g[0-9a-f]+)?-macos-arm64"
+
+          if gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' |
+             grep -Eq "$covered"; then
             echo "build=false" >> "$GITHUB_OUTPUT"
             echo "Already published — nothing to do."
             {
               echo "### No build needed"
-              echo "Upstream is at \`${upstream_tag}\`, which is already published as \`${release_tag}\`."
+              echo "Upstream is at \`${upstream_tag}\`, which is already covered by a published DMG."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
