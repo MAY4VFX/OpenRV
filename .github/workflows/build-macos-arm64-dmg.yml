@@ -3,9 +3,28 @@ name: Build macOS ARM64 DMG
 on:
   workflow_dispatch:
     inputs:
+      ref:
+        description: Commit, branch, or tag to build (defaults to this branch)
+        required: false
+        type: string
+        default: ""
       clean_dependencies:
         description: Ignore the dependency cache and rebuild everything
         required: true
+        type: boolean
+        default: false
+
+  # Lets the upstream release watcher build a tag that predates this workflow file.
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit, branch, or tag to build (defaults to this branch)
+        required: false
+        type: string
+        default: ""
+      clean_dependencies:
+        description: Ignore the dependency cache and rebuild everything
+        required: false
         type: boolean
         default: false
 
@@ -27,6 +46,8 @@ jobs:
       - name: Check out OpenRV
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          # Empty falls back to the ref the workflow was started from.
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
           submodules: recursive
 
