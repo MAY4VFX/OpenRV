@@ -19,6 +19,10 @@ inputs:
   skip_deps_cache:
     required: false
     default: 'false'
+  cmake-extra-args:
+    description: Extra arguments appended to the CMake configure command (space separated, no spaces inside a value)
+    required: false
+    default: ''
   macos_qt6_modules:
     required: false
     default: 'debug_info qt3d qt5compat qtcharts qtconnectivity qtdatavis3d qtgrpc qthttpserver qtimageformats qtlanguageserver qtlocation qtlottie qtmultimedia qtnetworkauth qtpdf qtpositioning qtquick3d qtquick3dphysics qtquickeffectmaker qtquicktimeline qtremoteobjects qtscxml qtsensors qtserialbus qtserialport qtshadertools qtspeech qtvirtualkeyboard qtwebchannel qtwebengine qtwebsockets qtwebview'
@@ -126,6 +130,14 @@ runs:
       run: echo "QT_HOME=${{ github.workspace }}/deps/Qt/${{ inputs.qt-version }}/macos" >> $GITHUB_ENV
       shell: bash
 
+    - name: Hash extra CMake arguments
+      # The dependency cache holds FFmpeg built with a given codec set, so a different
+      # configure line must not reuse it.
+      run: echo "CMAKE_EXTRA_ARGS_HASH=$(printf '%s' "$CMAKE_EXTRA_ARGS" | shasum -a 256 | cut -c1-12)" >> $GITHUB_ENV
+      shell: bash
+      env:
+        CMAKE_EXTRA_ARGS: ${{ inputs.cmake-extra-args }}
+
     - name: Check if the dependencies changed
       if: inputs.build-type == 'Release'
       uses: dorny/paths-filter@v3
@@ -145,7 +157,7 @@ runs:
           ./_build/RV_DEPS_*
           ./_build/cmake/dependencies
           ./_build/_deps
-        key: macos-${{ inputs.arch-type }}-${{ inputs.vfx-platform }}-${{ hashFiles('cmake/defaults/CYCOMMON.cmake') }}-dependencies
+        key: macos-${{ inputs.arch-type }}-${{ inputs.vfx-platform }}-${{ hashFiles('cmake/defaults/CYCOMMON.cmake') }}-${{ env.CMAKE_EXTRA_ARGS_HASH }}-dependencies
 
     # Uncomment to persist ccache in Actions cache (uses repo 10GB limit).
     # - name: Setup ccache
@@ -163,8 +175,10 @@ runs:
       run: |
         which cmake
         cmake --version
-        cmake -B _build -G "Ninja" -DCMAKE_BUILD_TYPE=${{ inputs.build-type }} -DRV_DEPS_QT_LOCATION=$QT_HOME -DRV_VFX_PLATFORM=${{ inputs.vfx-platform }}
+        cmake -B _build -G "Ninja" -DCMAKE_BUILD_TYPE=${{ inputs.build-type }} -DRV_DEPS_QT_LOCATION=$QT_HOME -DRV_VFX_PLATFORM=${{ inputs.vfx-platform }} $CMAKE_EXTRA_ARGS
       shell: bash
+      env:
+        CMAKE_EXTRA_ARGS: ${{ inputs.cmake-extra-args }}
 
     - name: Build OpenRV dependencies
       if: steps.cmake-dependencies.outputs.cache-hit != 'true'
@@ -194,4 +208,4 @@ runs:
           ./_build/RV_DEPS_*
           ./_build/cmake/dependencies
           ./_build/_deps
-        key: macos-${{ inputs.arch-type }}-${{ inputs.vfx-platform }}-${{ hashFiles('cmake/defaults/CYCOMMON.cmake') }}-dependencies
+        key: macos-${{ inputs.arch-type }}-${{ inputs.vfx-platform }}-${{ hashFiles('cmake/defaults/CYCOMMON.cmake') }}-${{ env.CMAKE_EXTRA_ARGS_HASH }}-dependencies
