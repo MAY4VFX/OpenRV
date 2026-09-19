@@ -36,16 +36,6 @@ concurrency:
   group: openrv-macos-arm64-dmg
   cancel-in-progress: false
 
-env:
-  # Upstream strips patent-encumbered codecs from its FFmpeg and blocks them by
-  # name in mio_ffmpeg, so a stock OpenRV cannot open ProRes, HEVC, AAC or DNxHD.
-  # This build is for our own pipeline, where those are the daily formats, so we
-  # put them back. Names are FFmpeg codec names; both lists feed the CMake options
-  # RV_FFMPEG_NON_FREE_{DE,EN}CODERS_TO_ENABLE (see cmake/dependencies/ffmpeg.cmake
-  # and src/lib/image/mio_ffmpeg/init.cpp).
-  RV_NONFREE_DECODERS: aac;aac_at;aac_fixed;aac_latm;ac3;ac3_fixed;eac3;dnxhd;dvvideo;hevc;mpeg2video;prores;prores_aw;prores_ks;prores_lgpl;prores_raw;qtrle;svq1;svq3;vp9
-  RV_NONFREE_ENCODERS: aac;dnxhd;dvvideo;prores;prores_aw;prores_ks;qtrle
-
 jobs:
   build:
     name: OpenRV CY2025 Release (Apple Silicon)
@@ -61,14 +51,19 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
-      # The ref above is usually an upstream tag, which carries neither our test
-      # media nor our version of the build action, so take both from this fork.
-      - name: Check out fork test media
+      # The ref above is usually an upstream tag, which carries neither our
+      # scripts, codec list and test media nor our version of the build action,
+      # so take them from this fork.
+      - name: Check out fork CI files
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: main
           path: fork-main
-          sparse-checkout: .github/test-media
+          sparse-checkout: .github
+
+      - name: Load codec lists
+        shell: bash
+        run: grep -v '^#' fork-main/.github/codecs.env >> "$GITHUB_ENV"
 
       # Upstream's build procedure, plus the cmake-extra-args input our fork adds.
       - name: Build and install OpenRV
@@ -100,9 +95,12 @@ jobs:
           version=$(git describe \
             --tags \
             --always \
-            --exclude '*-macos-*' | sed 's/^v//')
+            --exclude '*-macos-*' \
+            --exclude '*-linux-*' \
+            --exclude '*-windows-*' | sed 's/^v//')
           echo "RV_VERSION=$version" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=v${version}-macos-arm64" >> "$GITHUB_ENV"
+          echo "BUILD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Ad-hoc sign application
         shell: bash
@@ -112,26 +110,8 @@ jobs:
           codesign --verify --deep --strict --verbose=2 _install/RV.app
 
       - name: Smoke-test non-free codecs
-        # Every fixture fails on a stock OpenRV build; each must decode a frame here.
         shell: bash
-        run: |
-          set -euo pipefail
-          rvio=_install/RV.app/Contents/MacOS/rvio
-          mkdir -p smoke
-          status=0
-          for clip in fork-main/.github/test-media/*; do
-            name=$(basename "${clip%.*}")
-            if "$rvio" "$clip" -t 1-1 -o "smoke/${name}.#.jpg" > "smoke/${name}.log" 2>&1 \
-               && ! grep -q '^ERROR' "smoke/${name}.log" \
-               && test -s "smoke/${name}.0001.jpg"; then
-              echo "ok   $name"
-            else
-              echo "FAIL $name"
-              cat "smoke/${name}.log"
-              status=1
-            fi
-          done
-          exit $status
+        run: bash fork-main/.github/scripts/smoke-test-codecs.sh _install/RV.app/Contents/MacOS/rvls fork-main/.github/test-media
 
       - name: Create DMG
         shell: bash
@@ -163,43 +143,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-
-          title="OpenRV ${RV_VERSION} for macOS Apple Silicon (arm64)"
-          notes=$(cat <<EOF
-          Community build of ASWF OpenRV for Apple Silicon Macs.
-
+          extra_notes=$(cat <<EOF
           - Native arm64 build for M1, M2, M3, M4, and M5 Macs
-          - FFmpeg decoders upstream leaves out are enabled: ${RV_NONFREE_DECODERS//;/, }
-          - FFmpeg encoders upstream leaves out are enabled: ${RV_NONFREE_ENCODERS//;/, }
           - Ad-hoc code signed; not notarized by Apple
-          - Built automatically from commit ${GITHUB_SHA}
-          - DMG and SHA-256 checksum are attached below
 
           Installation: open the DMG and copy RV.app to /Applications. On the first launch, macOS verification may take several minutes.
           EOF
           )
-
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/* \
-              --clobber \
-              --repo "$GITHUB_REPOSITORY"
-            gh release edit "$RELEASE_TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$title" \
-              --notes "$notes"
-          else
-            gh release create "$RELEASE_TAG" dist/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "$title" \
-              --notes "$notes"
-          fi
-
-          asset_count=$(gh release view "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --json assets \
-            --jq '.assets | length')
-          test "$asset_count" -eq 2
+          bash fork-main/.github/scripts/publish-release.sh \
+            "macOS Apple Silicon (arm64)" \
+            "$extra_notes" \
+            dist
 
       - name: Clean workflow artifacts
         if: ${{ success() }}

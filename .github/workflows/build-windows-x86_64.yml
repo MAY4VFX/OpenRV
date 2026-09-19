@@ -1,0 +1,126 @@
+name: Build Windows x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit, branch, or tag to build (defaults to this branch)
+        required: false
+        type: string
+        default: ""
+
+  # Lets the upstream release watcher build a tag that predates this workflow file.
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit, branch, or tag to build (defaults to this branch)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: openrv-windows-x86_64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: OpenRV CY2025 Release (Windows x86_64)
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      SCCACHE_GHA_ENABLED: false
+
+    steps:
+      - name: Check out OpenRV
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Empty falls back to the ref the workflow was started from.
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          submodules: recursive
+
+      # The ref above is usually an upstream tag, which carries neither our
+      # scripts, codec list and test media nor our version of the build action,
+      # so take them from this fork.
+      - name: Check out fork CI files
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          path: fork-main
+          sparse-checkout: .github
+
+      - name: Load codec lists
+        shell: bash
+        run: grep -v '^#' fork-main/.github/codecs.env >> "$GITHUB_ENV"
+
+      # Upstream's build procedure, plus the cmake-extra-args input our fork adds.
+      - name: Build and install OpenRV
+        uses: MAY4VFX/OpenRV/.github/actions/build-windows@main
+        with:
+          build-type: Release
+          qt-version: 6.5.3
+          python-version: "3.11"
+          cmake-version: 3.31.6
+          vfx-platform: CY2025
+          msvc-component: 14.40.17.10.x86.x64
+          msvc-compiler: 14.40.33807
+          cmake-extra-args: >-
+            -DRV_FFMPEG_NON_FREE_DECODERS_TO_ENABLE=${{ env.RV_NONFREE_DECODERS }}
+            -DRV_FFMPEG_NON_FREE_ENCODERS_TO_ENABLE=${{ env.RV_NONFREE_ENCODERS }}
+
+      - name: Verify installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f _install/bin/rv.exe
+          test -f _install/bin/rvls.exe
+
+          version=$(git describe \
+            --tags \
+            --always \
+            --exclude '*-macos-*' \
+            --exclude '*-linux-*' \
+            --exclude '*-windows-*' | sed 's/^v//')
+          echo "RV_VERSION=$version" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=v${version}-windows-x86_64" >> "$GITHUB_ENV"
+          echo "BUILD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Smoke-test non-free codecs
+        shell: bash
+        run: bash fork-main/.github/scripts/smoke-test-codecs.sh _install/bin/rvls.exe fork-main/.github/test-media
+
+      - name: Create archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="OpenRV-${RV_VERSION}-windows-x86_64"
+
+          mkdir -p dist
+          mv _install "$name"
+          7z a -tzip -mx=5 "dist/${name}.zip" "$name" > /dev/null
+          (
+            cd dist
+            sha256sum "${name}.zip" > "${name}.zip.sha256"
+          )
+          ls -lh dist
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          extra_notes=$(cat <<EOF
+          - Built with MSVC 2022 for 64-bit Windows 10/11
+          - Not an installer: unpack the archive anywhere and run \`bin\\rv.exe\`
+
+          Installation: unzip OpenRV-*.zip, then run \`OpenRV-*\\bin\\rv.exe\`. SmartScreen may ask to confirm the first launch because the build is not signed.
+          EOF
+          )
+          bash fork-main/.github/scripts/publish-release.sh \
+            "Windows x86_64" \
+            "$extra_notes" \
+            dist

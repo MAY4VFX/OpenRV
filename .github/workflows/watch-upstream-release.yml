@@ -1,10 +1,11 @@
 name: Watch upstream releases
 
-# This fork exists to publish Apple Silicon DMGs of upstream OpenRV, which
-# Autodesk does not ship. Nothing in the source is ours, so there is no reason
-# to rebuild on a schedule: a build is only worth an hour of runner time when
-# upstream cuts a new release. This job is the cheap daily check that decides
-# whether that happened; the expensive build below only runs when it did.
+# This fork exists to publish binaries of upstream OpenRV, which upstream does
+# not ship, with the non-free codecs enabled (see .github/codecs.env). Nothing
+# in the source is ours, so there is no reason to rebuild on a schedule: a build
+# is only worth hours of runner time when upstream cuts a new release. This job
+# is the cheap daily check that decides whether that happened; the expensive
+# per-platform builds below only run for the platforms that lack a release.
 
 on:
   schedule:
@@ -29,7 +30,9 @@ jobs:
     timeout-minutes: 10
 
     outputs:
-      build: ${{ steps.compare.outputs.build }}
+      build_macos: ${{ steps.compare.outputs.build_macos }}
+      build_linux: ${{ steps.compare.outputs.build_linux }}
+      build_windows: ${{ steps.compare.outputs.build_windows }}
       ref: ${{ steps.compare.outputs.ref }}
       version: ${{ steps.compare.outputs.version }}
 
@@ -60,25 +63,33 @@ jobs:
           fi
 
           version="${upstream_tag#v}"
-          release_tag="v${version}-macos-arm64"
-
-          echo "latest upstream release : ${upstream_tag}"
-          echo "our release tag would be: ${release_tag}"
+          echo "latest upstream release: ${upstream_tag}"
 
           # A manual build off upstream's main lands as v4.0.1-5-g94a0cd90-macos-arm64:
           # the same release plus commits on top. That is newer than the release,
           # so it counts as covered and must not trigger a rebuild of the tag
           # itself. Anchoring the digits keeps 4.0.1 from matching 4.0.10.
           version_re="${version//./\\.}"
-          covered="^v${version_re}(-[0-9]+-g[0-9a-f]+)?-macos-arm64"
+          published=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName')
 
-          if gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' |
-             grep -Eq "$covered"; then
-            echo "build=false" >> "$GITHUB_OUTPUT"
+          missing=()
+          for platform in macos-arm64 linux-x86_64 windows-x86_64; do
+            key="build_${platform%%-*}"
+            if grep -Eq "^v${version_re}(-[0-9]+-g[0-9a-f]+)?-${platform}" <<<"$published"; then
+              echo "${key}=false" >> "$GITHUB_OUTPUT"
+              echo "v${version}-${platform}: already published"
+            else
+              echo "${key}=true" >> "$GITHUB_OUTPUT"
+              echo "v${version}-${platform}: missing"
+              missing+=("$platform")
+            fi
+          done
+
+          if [ ${#missing[@]} -eq 0 ]; then
             echo "Already published — nothing to do."
             {
               echo "### No build needed"
-              echo "Upstream is at \`${upstream_tag}\`, which is already covered by a published DMG."
+              echo "Upstream is at \`${upstream_tag}\`, which is already covered on every platform."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -91,23 +102,42 @@ jobs:
           git push origin "refs/tags/${upstream_tag}"
 
           {
-            echo "build=true"
             echo "ref=${upstream_tag}"
             echo "version=${version}"
           } >> "$GITHUB_OUTPUT"
 
           {
             echo "### Building ${upstream_tag}"
-            echo "Upstream published \`${upstream_tag}\` and no \`${release_tag}\` release exists here yet."
+            echo "Upstream published \`${upstream_tag}\`; releases still missing here: ${missing[*]}."
           } >> "$GITHUB_STEP_SUMMARY"
 
-  build:
-    name: Build DMG for ${{ needs.check.outputs.version }}
+  macos:
+    name: Build macOS DMG for ${{ needs.check.outputs.version }}
     needs: check
-    if: needs.check.outputs.build == 'true'
+    if: needs.check.outputs.build_macos == 'true'
     uses: ./.github/workflows/build-macos-arm64-dmg.yml
     permissions:
       contents: write
       actions: write
+    with:
+      ref: ${{ needs.check.outputs.ref }}
+
+  linux:
+    name: Build Linux archive for ${{ needs.check.outputs.version }}
+    needs: check
+    if: needs.check.outputs.build_linux == 'true'
+    uses: ./.github/workflows/build-linux-x86_64.yml
+    permissions:
+      contents: write
+    with:
+      ref: ${{ needs.check.outputs.ref }}
+
+  windows:
+    name: Build Windows archive for ${{ needs.check.outputs.version }}
+    needs: check
+    if: needs.check.outputs.build_windows == 'true'
+    uses: ./.github/workflows/build-windows-x86_64.yml
+    permissions:
+      contents: write
     with:
       ref: ${{ needs.check.outputs.ref }}

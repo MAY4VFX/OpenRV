@@ -1,0 +1,166 @@
+name: Build Linux x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit, branch, or tag to build (defaults to this branch)
+        required: false
+        type: string
+        default: ""
+      rocky_version:
+        description: Rocky Linux to build on. 9 is the VFX Platform CY2025 reference; 8 links against the older glibc 2.28 and runs on more distributions.
+        required: false
+        type: choice
+        options: ["9", "8"]
+        default: "9"
+
+  # Lets the upstream release watcher build a tag that predates this workflow file.
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit, branch, or tag to build (defaults to this branch)
+        required: false
+        type: string
+        default: ""
+      rocky_version:
+        description: Rocky Linux major version to build on
+        required: false
+        type: string
+        default: "9"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: openrv-linux-x86_64-rocky${{ inputs.rocky_version }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: OpenRV CY2025 Release (Rocky Linux ${{ inputs.rocky_version }} x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    container:
+      image: amd64/rockylinux:${{ inputs.rocky_version }}
+      # Same host mounts upstream's CI uses: the build action deletes them to free disk.
+      volumes:
+        - /usr/local/lib/android:/github/home/android
+        - /usr/share/dotnet:/github/home/dotnet
+        - /opt/ghc:/github/home/ghc
+        - /usr/local/.ghcup:/github/home/.ghcup
+        - /usr/local/graalvm:/github/home/graalvm
+        - /usr/local/share/powershell:/github/home/powershell
+        - /usr/local/share/chromium:/github/home/chromium
+        - /usr/local/lib/node_modules:/github/home/node_modules
+        - /opt/hostedtoolcache:/github/home/hostedtoolcache
+        - /usr/local/share/boost:/github/home/boost
+        - /usr/share/swift:/github/home/swift
+        - /usr/share/miniconda:/github/home/miniconda
+        - /usr/local/share/vcpkg:/github/home/vcpkg
+        - /home/runner/.cargo:/github/home/.cargo
+        - /home/runner/.rustup:/github/home/.rustup
+
+    steps:
+      - name: Install git
+        run: dnf install -y git
+        shell: bash
+
+      - name: Check out OpenRV
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Empty falls back to the ref the workflow was started from.
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          submodules: recursive
+
+      # The ref above is usually an upstream tag, which carries neither our
+      # scripts, codec list and test media nor our version of the build action,
+      # so take them from this fork.
+      - name: Check out fork CI files
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          path: fork-main
+          sparse-checkout: .github
+
+      - name: Load codec lists
+        shell: bash
+        run: grep -v '^#' fork-main/.github/codecs.env >> "$GITHUB_ENV"
+
+      # Upstream's build procedure, plus the cmake-extra-args input our fork adds.
+      - name: Build and install OpenRV
+        uses: MAY4VFX/OpenRV/.github/actions/build-linux@main
+        with:
+          rocky-version: ${{ inputs.rocky_version }}
+          build-type: Release
+          qt-version: 6.5.3
+          cmake-version: 3.31.6
+          python-version: 3.11.8
+          vfx-platform: CY2025
+          extra_repo: ${{ inputs.rocky_version == '8' && 'powertools' || 'crb' }}
+          cmake-extra-args: >-
+            -DRV_FFMPEG_NON_FREE_DECODERS_TO_ENABLE=${{ env.RV_NONFREE_DECODERS }}
+            -DRV_FFMPEG_NON_FREE_ENCODERS_TO_ENABLE=${{ env.RV_NONFREE_ENCODERS }}
+
+      - name: Verify installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x _install/bin/rv
+          test -x _install/bin/rvls
+          file _install/bin/rv || true
+
+          version=$(git describe \
+            --tags \
+            --always \
+            --exclude '*-macos-*' \
+            --exclude '*-linux-*' \
+            --exclude '*-windows-*' | sed 's/^v//')
+          echo "RV_VERSION=$version" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=v${version}-linux-x86_64" >> "$GITHUB_ENV"
+          echo "BUILD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Smoke-test non-free codecs
+        shell: bash
+        run: bash fork-main/.github/scripts/smoke-test-codecs.sh _install/bin/rvls fork-main/.github/test-media
+
+      - name: Create archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="OpenRV-${RV_VERSION}-linux-x86_64-rocky${{ inputs.rocky_version }}"
+
+          mkdir -p dist
+          mv _install "$name"
+          tar -czf "dist/${name}.tar.gz" "$name"
+          (
+            cd dist
+            sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          )
+          ls -lh dist
+
+      - name: Install GitHub CLI
+        shell: bash
+        run: |
+          dnf install -y 'dnf-command(config-manager)'
+          dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
+          dnf install -y gh
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          extra_notes=$(cat <<EOF
+          - Built on Rocky Linux ${{ inputs.rocky_version }} (glibc of that release); runs on it and on newer distributions
+          - Not an RPM: unpack the archive anywhere and run \`bin/rv\`
+
+          Installation: \`tar -xzf OpenRV-*.tar.gz\`, then \`OpenRV-*/bin/rv\`.
+          EOF
+          )
+          bash fork-main/.github/scripts/publish-release.sh \
+            "Linux x86_64 (Rocky Linux ${{ inputs.rocky_version }})" \
+            "$extra_notes" \
+            dist
